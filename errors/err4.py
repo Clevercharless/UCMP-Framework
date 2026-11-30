@@ -1,75 +1,3 @@
-Use this prompt directly with Copilot/ChatGPT:
-
-Modify my Databricks validation framework with the following requirements:
-
-Consolidate all validations into a single Excel report instead of creating separate files/folders for each table/file pair.
-
-Create only one Excel workbook named Validation_Report_<timestamp>.xlsx containing these sheets:
-
-Summary: File Name, Total Checks, Passed, Failed, Overall Result, Execution Timestamp.
-General_Validation: Record Count, Column Count, Column Names, Schema, Duplicate Rows, Aggregation Checks, Status, Difference.
-Column_Validation: Column-level validations including Null Count, Distinct Count, White Space, Min Value, Max Value, Status, Failed Checks.
-
-Add a new column called Difference in the General Validation sheet.
-
-For numeric validations, calculate Azure - AWS.
-For non-numeric validations, leave blank.
-
-Remove the current column renaming convention that generates names such as:
-
-col_40_Transaction_Amount
-col_5_Customer_ID Instead, preserve the original sanitized column names such as:
-Transaction_Amount
-Customer_ID If duplicate column names exist, append a suffix like:
-Transaction_Amount_1
-Transaction_Amount_2
-
-Integrate aggregation validation into the main validation framework instead of keeping it as a separate code block.
-
-Create a configurable section such as:
-
-AGGREGATION_COLUMNS = [
-    "Transaction_Amount",
-    "Loan_Amount",
-    "Disbursement_Amount"
-]
-
-
-For every configured column:
-
-Calculate Azure SUM
-
-Calculate AWS SUM
-
-Calculate Difference
-
-Calculate Difference Percentage
-
-Add the result into the General_Validation sheet.
-
-Remove the separate post-processing block currently used for:
-az_count = azure_df.count()
-aws_count = aws_df.count()
-
-az_sum = azure_df.agg(...)
-aws_sum = aws_df.agg(...)
-
-
-and integrate these checks into the main validation loop.
-
-Accumulate results for all entries in FILE_PAIRS using:
-all_general_reports
-all_column_reports
-all_summary_reports
-
-
-and perform a final union after processing all file pairs.
-
-At the end of execution, generate only one Excel file containing all tables/files with a File_Name column identifying the source table/file.
-
-Provide the complete production-ready code with optimal performance, proper caching/unpersisting, error handling, and Excel export using pandas + openpyxl.
-
-Ensure the final solution is scalable for hundreds of file pairs and avoids repeated .count() operations wherever possible.
 
 # ============================================================
 # 1. IMPORTS
@@ -77,9 +5,14 @@ Ensure the final solution is scalable for hundreds of file pairs and avoids repe
 
 import re
 import os
+import logging
 from datetime import datetime
+from decimal import Decimal
+
+import pandas as pd
 
 from pyspark.sql import functions as F
+from pyspark.sql.types import NumericType
 from pyspark.storagelevel import StorageLevel
 
 
@@ -87,92 +20,27 @@ from pyspark.storagelevel import StorageLevel
 # 2. REPORT CONFIGURATION
 # ============================================================
 
-# Change this to the Workspace folder where you want reports.
-# Ensure you have write permission to this folder.
-
 REPORT_BASE_PATH = (
-    "/Workspace/Users/charless.binny@poonawallafincorp.com/validation/Validation_Reports"
+    "/Workspace/Users/charless.binny@poonawallafincorp.com/"
+    "validation/Validation_Reports"
 )
 
-# Generate timestamp once per notebook execution
 RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-# Unique folder for this execution
-RUN_PATH = os.path.join(
-    REPORT_BASE_PATH,
-    RUN_TIMESTAMP
+EXECUTION_TIMESTAMP = datetime.now().strftime(
+    "%Y-%m-%d %H:%M:%S"
 )
 
-print(f"Report execution timestamp: {RUN_TIMESTAMP}")
-print(f"Report destination: {RUN_PATH}")
+REPORT_FILE = os.path.join(
+    REPORT_BASE_PATH,
+    f"Validation_Report_{RUN_TIMESTAMP}.xlsx"
+)
+
+os.makedirs(REPORT_BASE_PATH, exist_ok=True)
 
 
 # ============================================================
-# 3. COLUMN CLEANING FUNCTIONS
-# ============================================================
-
-def normalize_columns(df):
-    new_cols = []
-    seen = {}
-
-    for col in df.columns:
-
-        new_col = re.sub(r'[^a-zA-Z0-9_]', '_', col)
-        new_col = re.sub(r'_+', '_', new_col)
-        new_col = new_col.strip('_')
-
-        key = new_col.lower()
-
-        if key in seen:
-            seen[key] += 1
-            new_col = f"{new_col}_{seen[key]}"
-        else:
-            seen[key] = 1
-
-        new_cols.append(new_col)
-
-    return df.toDF(*new_cols)
-
-
-def sanitize_columns(df):
-    new_cols = []
-
-    for c in df.columns:
-        n = re.sub(r"[ ,;{}()\n\t=]+", "_", c.strip())
-        n = n.strip("_")
-        new_cols.append(n)
-
-    return df.toDF(*new_cols)
-
-
-def make_unique_columns(df):
-    new_names = []
-
-    for i, col in enumerate(df.columns):
-        safe_name = f"col_{i}_{re.sub(r'[^A-Za-z0-9]', '_', col)}"
-        new_names.append(safe_name)
-
-    return df.toDF(*new_names), dict(zip(new_names, df.columns))
-
-
-# ============================================================
-# 4. FILE PAIRS
-# ============================================================
-
-FILE_PAIRS = [
-
-    
-    {
-        "name": "CCA_Disbursal_disbursal_tracking_report",
-        "azure": "/Workspace/Users/charless.binny@poonawallafincorp.com/validation/Validation_files/CCA_Disbursal_disbursal_tracking_report.csv",
-        "aws": "s3://bkt-dl-raw-prod-tableau-apps-aps1/qlik_apps/MD_Disbursal_RealTime/archive/2026-11-09/CCA_Disbursal_disbursal_tracking_report.csv",
-    }
-   
-]
-
-
-# ============================================================
-# 5. VALIDATION CONFIGURATION
+# 3. VALIDATION CONFIGURATION
 # ============================================================
 
 DELIMITER = ","
@@ -185,84 +53,666 @@ CHECKS = [
     "Max Value"
 ]
 
-PREFIX_PATTERN = r"(?<![A-Za-z0-9])col_\d+_"
-TRAILING_PATTERN = r"_+(?=[,'\]\)]|$)"
+# Configure aggregation columns here.
+AGGREGATION_COLUMNS = [
+    "Transaction_Amount",
+    "Loan_Amount",
+    "Disbursement_Amount"
+]
+
+# Relative tolerance for floating-point comparisons.
+NUMERIC_TOLERANCE = 1e-9
+
+# Set True to compare column names in their original order.
+STRICT_COLUMN_ORDER = True
+
+# Continue processing other file pairs when one pair fails.
+CONTINUE_ON_ERROR = True
 
 
-def clean_report_text(column_name):
+# ============================================================
+# 4. FILE PAIRS
+# ============================================================
 
-    return F.regexp_replace(
-        F.regexp_replace(
-            F.col(column_name),
-            PREFIX_PATTERN,
-            ""
+FILE_PAIRS = [
+
+    {
+        "name": "CCA_Disbursal_disbursal_tracking_report",
+
+        "azure": (
+            "/Workspace/Users/charless.binny@poonawallafincorp.com/"
+            "validation/Validation_files/"
+            "CCA_Disbursal_disbursal_tracking_report.csv"
         ),
-        TRAILING_PATTERN,
-        ""
+
+        "aws": (
+            "s3://bkt-dl-raw-prod-tableau-apps-aps1/"
+            "qlik_apps/MD_Disbursal_RealTime/archive/"
+            "2026-11-09/CCA_Disbursal_disbursal_tracking_report.csv"
+        )
+    }
+
+]
+
+
+# ============================================================
+# 5. LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+logger = logging.getLogger("DatabricksValidation")
+
+
+# ============================================================
+# 6. GLOBAL REPORT COLLECTIONS
+# ============================================================
+
+all_general_reports = []
+all_column_reports = []
+all_summary_reports = []
+
+
+# ============================================================
+# 7. COLUMN NAME SANITIZATION
+# ============================================================
+
+def sanitize_column_name(column_name):
+
+    name = re.sub(
+        r"[^A-Za-z0-9_]",
+        "_",
+        column_name.strip()
     )
 
+    name = re.sub(r"_+", "_", name)
+
+    name = name.strip("_")
+
+    return name or "Unnamed_Column"
+
+
+def make_unique_column_names(columns):
+
+    """
+    Preserves original sanitized names.
+
+    Duplicate names receive suffixes:
+    Transaction_Amount
+    Transaction_Amount_1
+    Transaction_Amount_2
+
+    Matching is case-insensitive to avoid ambiguous
+    references in Spark SQL.
+    """
+
+    seen = {}
+    result = []
+
+    for column in columns:
+
+        base_name = sanitize_column_name(column)
+
+        key = base_name.lower()
+
+        occurrence = seen.get(key, 0)
+
+        if occurrence == 0:
+            new_name = base_name
+        else:
+            new_name = f"{base_name}_{occurrence}"
+
+        seen[key] = occurrence + 1
+
+        result.append(new_name)
+
+    return result
+
+
+def normalize_dataframe_columns(df):
+
+    new_columns = make_unique_column_names(df.columns)
+
+    return df.toDF(*new_columns)
+
 
 # ============================================================
-# 6. HELPER FUNCTIONS
+# 8. HELPER FUNCTIONS
 # ============================================================
 
-def add_result(validation, column, azure_value, aws_value):
+def safe_value(value):
 
-    report.append({
+    if value is None:
+        return None
 
-        "Validation Type": validation,
-        "Column": column,
-        "Azure": str(azure_value),
-        "AWS": str(aws_value),
-        "Status": "PASS" if azure_value == aws_value else "FAIL"
+    if isinstance(value, Decimal):
+        return float(value)
+
+    return value
+
+
+def values_equal(a, b):
+
+    if a is None and b is None:
+        return True
+
+    if a is None or b is None:
+        return False
+
+    if isinstance(a, (int, float, Decimal)) and isinstance(
+        b, (int, float, Decimal)
+    ):
+
+        return abs(float(a) - float(b)) <= NUMERIC_TOLERANCE
+
+    return a == b
+
+
+def calculate_difference(azure_value, aws_value):
+
+    """
+    Numeric difference = Azure - AWS.
+    Non-numeric values return blank.
+    """
+
+    if (
+        isinstance(azure_value, (int, float, Decimal))
+        and isinstance(aws_value, (int, float, Decimal))
+    ):
+
+        return float(azure_value) - float(aws_value)
+
+    return None
+
+
+def calculate_difference_percentage(azure_value, aws_value):
+
+    if azure_value is None or aws_value is None:
+        return None
+
+    if not isinstance(
+        azure_value, (int, float, Decimal)
+    ):
+        return None
+
+    if not isinstance(
+        aws_value, (int, float, Decimal)
+    ):
+        return None
+
+    if float(azure_value) == 0:
+        return 0.0 if float(aws_value) == 0 else None
+
+    return (
+        (float(azure_value) - float(aws_value))
+        / abs(float(azure_value))
+    ) * 100
+
+
+def get_status(azure_value, aws_value):
+
+    return "PASS" if values_equal(
+        azure_value, aws_value
+    ) else "FAIL"
+
+
+def add_general_result(
+    pair_name,
+    validation_type,
+    azure_value,
+    aws_value,
+    status=None
+):
+
+    if status is None:
+        status = get_status(azure_value, aws_value)
+
+    difference = calculate_difference(
+        azure_value,
+        aws_value
+    )
+
+    all_general_reports.append({
+
+        "File_Name": pair_name,
+
+        "Validation Type": validation_type,
+
+        "Azure": str(azure_value) if azure_value is not None else "",
+
+        "AWS": str(aws_value) if aws_value is not None else "",
+
+        "Status": status,
+
+        "Difference": difference
 
     })
 
 
-def save_csv_to_workspace(dataframe, file_path):
+# ============================================================
+# 9. DATAFRAME READING
+# ============================================================
 
-    """
-    Saves a Pandas DataFrame as a CSV file
-    inside the Databricks Workspace.
-    """
+def read_source_file(file_path):
 
-    directory = os.path.dirname(file_path)
-
-    os.makedirs(directory, exist_ok=True)
-
-    dataframe.to_csv(
-        file_path,
-        index=False,
-        encoding="utf-8"
+    return (
+        spark.read
+        .option("header", True)
+        .option("inferSchema", True)
+        .option("delimiter", DELIMITER)
+        .csv(file_path)
     )
 
-    print(f"Saved: {file_path}")
+
+# ============================================================
+# 10. COLUMN METADATA
+# ============================================================
+
+def get_numeric_columns(df):
+
+    return {
+
+        field.name
+
+        for field in df.schema.fields
+
+        if isinstance(field.dataType, NumericType)
+
+    }
 
 
 # ============================================================
-# 7. CREATE EXECUTION DIRECTORY
+# 11. GENERAL VALIDATION
 # ============================================================
 
-os.makedirs(RUN_PATH, exist_ok=True)
+def run_general_validation(
+    pair_name,
+    azure_df,
+    aws_df,
+    azure_count,
+    aws_count
+):
 
-print("=" * 60)
-print("VALIDATION EXECUTION STARTED")
-print("=" * 60)
+    # --------------------------------------------------------
+    # RECORD COUNT
+    # --------------------------------------------------------
+
+    add_general_result(
+        pair_name,
+        "Record Count",
+        azure_count,
+        aws_count
+    )
+
+    # --------------------------------------------------------
+    # COLUMN COUNT
+    # --------------------------------------------------------
+
+    add_general_result(
+        pair_name,
+        "Column Count",
+        len(azure_df.columns),
+        len(aws_df.columns)
+    )
+
+    # --------------------------------------------------------
+    # COLUMN NAMES
+    # --------------------------------------------------------
+
+    azure_columns = azure_df.columns
+    aws_columns = aws_df.columns
+
+    if STRICT_COLUMN_ORDER:
+
+        add_general_result(
+            pair_name,
+            "Column Names",
+            ",".join(azure_columns),
+            ",".join(aws_columns)
+        )
+
+    else:
+
+        add_general_result(
+            pair_name,
+            "Column Names",
+            ",".join(sorted(azure_columns)),
+            ",".join(sorted(aws_columns))
+        )
+
+    # --------------------------------------------------------
+    # SCHEMA
+    # --------------------------------------------------------
+
+    azure_schema = str(azure_df.dtypes)
+    aws_schema = str(aws_df.dtypes)
+
+    add_general_result(
+        pair_name,
+        "Schema",
+        azure_schema,
+        aws_schema
+    )
+
+    # --------------------------------------------------------
+    # DUPLICATE ROWS
+    # --------------------------------------------------------
+
+    # Duplicate counts require a distinct-row operation.
+    # These are separate actions because exact duplicate
+    # counting cannot be obtained from simple column metrics.
+
+    azure_distinct_count = (
+        azure_df.dropDuplicates().count()
+    )
+
+    aws_distinct_count = (
+        aws_df.dropDuplicates().count()
+    )
+
+    azure_duplicates = azure_count - azure_distinct_count
+    aws_duplicates = aws_count - aws_distinct_count
+
+    add_general_result(
+        pair_name,
+        "Duplicate Rows",
+        azure_duplicates,
+        aws_duplicates
+    )
+
+    # --------------------------------------------------------
+    # AGGREGATION VALIDATION
+    # --------------------------------------------------------
+
+    azure_numeric = get_numeric_columns(azure_df)
+    aws_numeric = get_numeric_columns(aws_df)
+
+    common_columns = set(azure_df.columns).intersection(
+        set(aws_df.columns)
+    )
+
+    for column in AGGREGATION_COLUMNS:
+
+        if column not in common_columns:
+
+            logger.warning(
+                "Aggregation column missing: %s | %s",
+                pair_name,
+                column
+            )
+
+            continue
+
+        if (
+            column not in azure_numeric
+            or column not in aws_numeric
+        ):
+
+            logger.warning(
+                "Skipping non-numeric aggregation column: %s",
+                column
+            )
+
+            continue
+
+        # Both aggregation values are calculated using
+        # the combined validation aggregation action.
+        # Results are retrieved from the metric dictionaries.
+
+        azure_sum = azure_metrics.get(
+            ("sum", column)
+        )
+
+        aws_sum = aws_metrics.get(
+            ("sum", column)
+        )
+
+        difference = calculate_difference(
+            azure_sum,
+            aws_sum
+        )
+
+        difference_percentage = calculate_difference_percentage(
+            azure_sum,
+            aws_sum
+        )
+
+        status = get_status(
+            azure_sum,
+            aws_sum
+        )
+
+        all_general_reports.append({
+
+            "File_Name": pair_name,
+
+            "Validation Type": f"Aggregation - {column}",
+
+            "Azure": str(azure_sum),
+
+            "AWS": str(aws_sum),
+
+            "Difference": difference,
+
+            "Difference Percentage": difference_percentage,
+
+            "Status": status
+
+        })
 
 
 # ============================================================
-# 8. PROCESS EACH FILE PAIR
+# 12. SINGLE-PASS COLUMN METRICS
+# ============================================================
+
+def calculate_column_metrics(df, columns, include_sums=False):
+
+    """
+    Calculates column metrics in one Spark aggregation.
+
+    Metrics:
+    - Null Count
+    - Distinct Count
+    - White Space
+    - Min Value
+    - Max Value
+    - SUM for configured numeric columns
+
+    This reduces repeated Spark actions.
+    """
+
+    expressions = []
+
+    for column in columns:
+
+        col_ref = F.col(column)
+
+        string_ref = col_ref.cast("string")
+
+        expressions.extend([
+
+            F.count(
+                F.when(col_ref.isNull(), 1)
+            ).alias(f"{column}__null"),
+
+            F.countDistinct(
+                col_ref
+            ).alias(f"{column}__distinct"),
+
+            F.count(
+                F.when(
+                    col_ref.isNotNull()
+                    & (string_ref != F.trim(string_ref)),
+                    1
+                )
+            ).alias(f"{column}__whitespace"),
+
+            F.min(
+                col_ref
+            ).alias(f"{column}__min"),
+
+            F.max(
+                col_ref
+            ).alias(f"{column}__max")
+
+        ])
+
+        if include_sums and column in AGGREGATION_COLUMNS:
+
+            if isinstance(
+                df.schema[column].dataType,
+                NumericType
+            ):
+
+                expressions.append(
+                    F.sum(col_ref).alias(
+                        f"{column}__sum"
+                    )
+                )
+
+    result = df.agg(*expressions).first().asDict()
+
+    metrics = {}
+
+    for column in columns:
+
+        metrics[("null", column)] = result.get(
+            f"{column}__null"
+        )
+
+        metrics[("distinct", column)] = result.get(
+            f"{column}__distinct"
+        )
+
+        metrics[("whitespace", column)] = result.get(
+            f"{column}__whitespace"
+        )
+
+        metrics[("min", column)] = result.get(
+            f"{column}__min"
+        )
+
+        metrics[("max", column)] = result.get(
+            f"{column}__max"
+        )
+
+        if include_sums:
+
+            metrics[("sum", column)] = result.get(
+                f"{column}__sum"
+            )
+
+    return metrics
+
+
+# ============================================================
+# 13. COLUMN VALIDATION
+# ============================================================
+
+def run_column_validation(
+    pair_name,
+    azure_df,
+    aws_df
+):
+
+    azure_columns = azure_df.columns
+    aws_columns = aws_df.columns
+
+    common_columns = [
+        c for c in azure_columns if c in aws_columns
+    ]
+
+    # Metrics are computed in one aggregation per source.
+    azure_metrics = calculate_column_metrics(
+        azure_df,
+        common_columns,
+        include_sums=True
+    )
+
+    aws_metrics = calculate_column_metrics(
+        aws_df,
+        common_columns,
+        include_sums=True
+    )
+
+    failed_check_count = 0
+
+    for column in common_columns:
+
+        results = {
+
+            "Null Count": (
+                azure_metrics[("null", column)],
+                aws_metrics[("null", column)]
+            ),
+
+            "Distinct Count": (
+                azure_metrics[("distinct", column)],
+                aws_metrics[("distinct", column)]
+            ),
+
+            "White Space": (
+                azure_metrics[("whitespace", column)],
+                aws_metrics[("whitespace", column)]
+            ),
+
+            "Min Value": (
+                azure_metrics[("min", column)],
+                aws_metrics[("min", column)]
+            ),
+
+            "Max Value": (
+                azure_metrics[("max", column)],
+                aws_metrics[("max", column)]
+            )
+
+        }
+
+        failed_checks = []
+
+        row = {
+
+            "File_Name": pair_name,
+
+            "Column": column
+
+        }
+
+        for check_name, (azure_value, aws_value) in results.items():
+
+            row[f"{check_name} Azure"] = safe_value(azure_value)
+
+            row[f"{check_name} AWS"] = safe_value(aws_value)
+
+            if not values_equal(azure_value, aws_value):
+
+                failed_checks.append(check_name)
+
+                failed_check_count += 1
+
+        row["Status"] = (
+            "FAIL" if failed_checks else "PASS"
+        )
+
+        row["Failed Checks"] = ", ".join(failed_checks)
+
+        all_column_reports.append(row)
+
+    return failed_check_count
+
+
+# ============================================================
+# 14. MAIN VALIDATION LOOP
 # ============================================================
 
 for pair in FILE_PAIRS:
 
-    PAIR_NAME = pair["name"]
-    AZURE_FILE = pair["azure"]
-    AWS_FILE = pair["aws"]
+    pair_name = pair["name"]
 
-    print("\n" + "#" * 60)
-    print(f"VALIDATING : {PAIR_NAME}")
-    print("#" * 60)
+    logger.info("Starting validation: %s", pair_name)
 
     azure_df = None
     aws_df = None
@@ -270,38 +720,20 @@ for pair in FILE_PAIRS:
     try:
 
         # ----------------------------------------------------
-        # READ AZURE FILE
+        # READ DATA
         # ----------------------------------------------------
 
-        azure_df = (
-            spark.read
-            .option("header", True)
-            .option("inferSchema", True)
-            .option("delimiter", DELIMITER)
-            .csv(AZURE_FILE)
-        )
+        azure_df = read_source_file(pair["azure"])
+
+        aws_df = read_source_file(pair["aws"])
 
         # ----------------------------------------------------
-        # READ AWS FILE
+        # NORMALIZE COLUMN NAMES
         # ----------------------------------------------------
 
-        aws_df = (
-            spark.read
-            .option("header", True)
-            .option("inferSchema", True)
-            .option("delimiter", DELIMITER)
-            .csv(AWS_FILE)
-        )
+        azure_df = normalize_dataframe_columns(azure_df)
 
-        # ----------------------------------------------------
-        # SANITIZE COLUMN NAMES
-        # ----------------------------------------------------
-
-        azure_df = sanitize_columns(azure_df)
-        aws_df = sanitize_columns(aws_df)
-
-        azure_df, azure_col_map = make_unique_columns(azure_df)
-        aws_df, aws_col_map = make_unique_columns(aws_df)
+        aws_df = normalize_dataframe_columns(aws_df)
 
         # ----------------------------------------------------
         # CACHE DATAFRAMES
@@ -315,361 +747,300 @@ for pair in FILE_PAIRS:
             StorageLevel.MEMORY_AND_DISK
         )
 
-        azure_df.count()
-        aws_df.count()
-
-        report = []
-
         # ----------------------------------------------------
-        # RECORD COUNT
+        # RECORD COUNTS
         # ----------------------------------------------------
 
-        az_count = azure_df.count()
+        # Materialize cache and calculate count only once.
+        azure_count = azure_df.count()
+
         aws_count = aws_df.count()
 
-        add_result(
-            "Record Count",
-            "-",
-            az_count,
+        # ----------------------------------------------------
+        # COLUMN MATCHING
+        # ----------------------------------------------------
+
+        common_columns = set(
+            azure_df.columns
+        ).intersection(
+            set(aws_df.columns)
+        )
+
+        missing_azure = set(
+            aws_df.columns
+        ) - set(
+            azure_df.columns
+        )
+
+        missing_aws = set(
+            azure_df.columns
+        ) - set(
+            aws_df.columns
+        )
+
+        if missing_azure or missing_aws:
+
+            logger.warning(
+                "Column mismatch for %s | Missing in Azure: %s | "
+                "Missing in AWS: %s",
+                pair_name,
+                missing_azure,
+                missing_aws
+            )
+
+        # ----------------------------------------------------
+        # CALCULATE METRICS
+        # ----------------------------------------------------
+
+        azure_metrics = calculate_column_metrics(
+            azure_df,
+            sorted(common_columns),
+            include_sums=True
+        )
+
+        aws_metrics = calculate_column_metrics(
+            aws_df,
+            sorted(common_columns),
+            include_sums=True
+        )
+
+        # ----------------------------------------------------
+        # GENERAL VALIDATION
+        # ----------------------------------------------------
+
+        run_general_validation(
+            pair_name,
+            azure_df,
+            aws_df,
+            azure_count,
             aws_count
         )
 
         # ----------------------------------------------------
-        # COLUMN COUNT
+        # COLUMN VALIDATION
         # ----------------------------------------------------
 
-        add_result(
-            "Column Count",
-            "-",
-            len(azure_df.columns),
-            len(aws_df.columns)
+        failed_column_checks = run_column_validation(
+            pair_name,
+            azure_df,
+            aws_df
         )
 
         # ----------------------------------------------------
-        # COLUMN NAMES
+        # SUMMARY CALCULATION
         # ----------------------------------------------------
 
-        add_result(
-            "Column Names",
-            "-",
-            ",".join(azure_df.columns),
-            ",".join(aws_df.columns)
-        )
-
-        # ----------------------------------------------------
-        # SCHEMA
-        # ----------------------------------------------------
-
-        add_result(
-            "Schema",
-            "-",
-            azure_df.dtypes,
-            aws_df.dtypes
-        )
-
-        # ----------------------------------------------------
-        # DUPLICATE ROWS
-        # ----------------------------------------------------
-
-        az_dup = (
-            az_count -
-            azure_df.dropDuplicates().count()
-        )
-
-        aws_dup = (
-            aws_count -
-            aws_df.dropDuplicates().count()
-        )
-
-        add_result(
-            "Duplicate Rows",
-            "-",
-            az_dup,
-            aws_dup
-        )
-
-        # ----------------------------------------------------
-        # COLUMN LEVEL VALIDATION
-        # ----------------------------------------------------
-
-        column_rows = []
-        column_failed_checks = 0
-
-        for col in azure_df.columns:
-
-            # Null count
-            az_null = azure_df.filter(F.col(col).isNull()).count()
-            aws_null = aws_df.filter(F.col(col).isNull()).count()
-
-            # Distinct count
-            az_distinct = azure_df.select(col).distinct().count()
-            aws_distinct = aws_df.select(col).distinct().count()
-
-            # White space count
-            az_ws = azure_df.filter(
-                F.col(col).cast("string") !=
-                F.trim(F.col(col).cast("string"))
-            ).count()
-
-            aws_ws = aws_df.filter(
-                F.col(col).cast("string") !=
-                F.trim(F.col(col).cast("string"))
-            ).count()
-
-            # Min value
-            az_min = azure_df.select(F.min(col)).first()[0]
-            aws_min = aws_df.select(F.min(col)).first()[0]
-
-            # Max value
-            az_max = azure_df.select(F.max(col)).first()[0]
-            aws_max = aws_df.select(F.max(col)).first()[0]
-
-            results = {
-                "Null Count":     (az_null, aws_null),
-                "Distinct Count": (az_distinct, aws_distinct),
-                "White Space":    (az_ws, aws_ws),
-                "Min Value":      (az_min, aws_min),
-                "Max Value":      (az_max, aws_max),
-            }
-
-            failed_list = [name for name, (a, b) in results.items() if a != b]
-            column_failed_checks += len(failed_list)
-
-            row = [col]
-            for name in CHECKS:
-                a, b = results[name]
-                row += [str(a), str(b)]
-            row += ["PASS" if not failed_list else "FAIL", ", ".join(failed_list)]
-
-            column_rows.append(tuple(row))
-
-        # ----------------------------------------------------
-        # CREATE COLUMN REPORT SCHEMA
-        # ----------------------------------------------------
-
-        column_schema = ["Column"]
-
-        for name in CHECKS:
-
-            column_schema += [
-                f"{name} Azure",
-                f"{name} AWS"
-            ]
-
-        column_schema += [
-            "Status",
-            "Failed Checks"
+        general_results = [
+            row for row in all_general_reports
+            if row["File_Name"] == pair_name
         ]
 
-        # ----------------------------------------------------
-        # CREATE REPORT DATAFRAMES
-        # ----------------------------------------------------
+        column_results = [
+            row for row in all_column_reports
+            if row["File_Name"] == pair_name
+        ]
 
-        report_df = spark.createDataFrame(report)
-
-        column_report_df = spark.createDataFrame(
-            column_rows,
-            column_schema
+        general_failed = sum(
+            1 for row in general_results
+            if row["Status"] == "FAIL"
         )
 
-        # ----------------------------------------------------
-        # CLEAN REPORT COLUMN NAMES
-        # ----------------------------------------------------
+        general_total = len(general_results)
 
-        report_df = (
-            report_df
-            .withColumn(
-                "Azure",
-                F.when(
-                    F.col("Validation Type").isin(
-                        "Column Names",
-                        "Schema"
-                    ),
-                    clean_report_text("Azure")
-                ).otherwise(F.col("Azure"))
-            )
-            .withColumn(
-                "AWS",
-                F.when(
-                    F.col("Validation Type").isin(
-                        "Column Names",
-                        "Schema"
-                    ),
-                    clean_report_text("AWS")
-                ).otherwise(F.col("AWS"))
-            )
+        # Five checks per common column.
+        column_total = len(column_results) * len(CHECKS)
+
+        total_checks = general_total + column_total
+
+        failed_checks = (
+            general_failed + failed_column_checks
         )
 
-        column_report_df = (
-            column_report_df
-            .withColumn(
-                "Column",
-                clean_report_text("Column")
-            )
-        )
-
-        # ----------------------------------------------------
-        # DISPLAY REPORTS
-        # ----------------------------------------------------
-
-        display(report_df)
-        display(column_report_df)
-
-        # ----------------------------------------------------
-        # SUMMARY
-        # ----------------------------------------------------
-
-        general_total = report_df.count()
-
-        general_failed = (
-            report_df
-            .filter("Status='FAIL'")
-            .count()
-        )
-
-        total = (
-            general_total +
-            len(column_rows) * len(CHECKS)
-        )
-
-        failed = (
-            general_failed +
-            column_failed_checks
-        )
-
-        passed = total - failed
+        passed_checks = total_checks - failed_checks
 
         overall_result = (
-            "PASS" if failed == 0 else "FAIL"
+            "PASS" if failed_checks == 0 else "FAIL"
         )
 
-        print("=" * 60)
-        print(f"VALIDATION SUMMARY : {PAIR_NAME}")
-        print("=" * 60)
+        all_summary_reports.append({
 
-        print(f"Total Checks : {total}")
-        print(f"Passed       : {passed}")
-        print(f"Failed       : {failed}")
+            "File Name": pair_name,
 
-        print("=" * 60)
-        print(f"OVERALL RESULT : {overall_result}")
+            "Total Checks": total_checks,
 
-        # ====================================================
-        # 9. SAVE REPORTS TO DATABRICKS WORKSPACE
-        # ====================================================
+            "Passed": passed_checks,
 
-        PAIR_PATH = os.path.join(
-            RUN_PATH,
-            PAIR_NAME
-        )
+            "Failed": failed_checks,
 
-        os.makedirs(
-            PAIR_PATH,
-            exist_ok=True
-        )
-
-        # General report
-        general_pdf = report_df.toPandas()
-
-        save_csv_to_workspace(
-            general_pdf,
-            os.path.join(
-                PAIR_PATH,
-                "general_report.csv"
-            )
-        )
-
-        # Column-level report
-        column_pdf = column_report_df.toPandas()
-
-        save_csv_to_workspace(
-            column_pdf,
-            os.path.join(
-                PAIR_PATH,
-                "column_report.csv"
-            )
-        )
-
-        # Summary report
-        import pandas as pd
-
-        summary_pdf = pd.DataFrame([{
-
-            "File Name": PAIR_NAME,
-            "Total Checks": total,
-            "Passed": passed,
-            "Failed": failed,
             "Overall Result": overall_result,
-            "Execution Timestamp": RUN_TIMESTAMP
 
-        }])
+            "Execution Timestamp": EXECUTION_TIMESTAMP
 
-        save_csv_to_workspace(
-            summary_pdf,
-            os.path.join(
-                PAIR_PATH,
-                "summary.csv"
-            )
+        })
+
+        logger.info(
+            "Completed: %s | Total: %s | Passed: %s | Failed: %s",
+            pair_name,
+            total_checks,
+            passed_checks,
+            failed_checks
         )
-
-        print("-" * 60)
-        print(f"REPORTS SAVED SUCCESSFULLY")
-        print(f"Location: {PAIR_PATH}")
-        print("-" * 60)
 
     except Exception as e:
 
-        print(f"VALIDATION ERROR for {PAIR_NAME}: {str(e)}")
+        logger.exception(
+            "Validation failed for %s",
+            pair_name
+        )
 
-        raise
+        all_summary_reports.append({
+
+            "File Name": pair_name,
+
+            "Total Checks": 0,
+
+            "Passed": 0,
+
+            "Failed": 0,
+
+            "Overall Result": "ERROR",
+
+            "Execution Timestamp": EXECUTION_TIMESTAMP
+
+        })
+
+        all_general_reports.append({
+
+            "File_Name": pair_name,
+
+            "Validation Type": "Execution Error",
+
+            "Azure": "",
+
+            "AWS": "",
+
+            "Status": "ERROR",
+
+            "Difference": None,
+
+            "Error Message": str(e)
+
+        })
+
+        if not CONTINUE_ON_ERROR:
+            raise
 
     finally:
 
-        # ----------------------------------------------------
-        # CLEANUP
-        # ----------------------------------------------------
-
         if azure_df is not None:
-            azure_df.unpersist()
+            azure_df.unpersist(blocking=False)
 
         if aws_df is not None:
-            aws_df.unpersist()
+            aws_df.unpersist(blocking=False)
 
 
 # ============================================================
-# 10. EXECUTION COMPLETED
+# 15. FINAL REPORT CONSOLIDATION
 # ============================================================
 
-print("\n" + "=" * 60)
-print("ALL VALIDATION PROCESSES COMPLETED")
-print("=" * 60)
+general_pdf = pd.DataFrame(all_general_reports)
 
-print(f"Execution Timestamp : {RUN_TIMESTAMP}")
-print(f"Reports Location    : {RUN_PATH}")
-print("=" * 60)
+column_pdf = pd.DataFrame(all_column_reports)
 
-az_count  = azure_df.count()
-aws_count = aws_df.count()
+summary_pdf = pd.DataFrame(all_summary_reports)
 
-diff     = az_count - aws_count
-diff_pct = (diff / az_count * 100) if az_count != 0 else 0
 
-print(f"Azure Count : {az_count}")
-print(f"AWS Count   : {aws_count}")
-print(f"Diff        : {diff}")
-print(f"Diff %      : {diff_pct:.4f}%")
-print("Status      :", "PASS" if diff == 0 else "FAIL")
+# ============================================================
+# 16. EXCEL EXPORT
+# ============================================================
 
-COL = "col_40_Transaction_Amount"   # renamed column name (check azure_df.columns)
+with pd.ExcelWriter(
+    REPORT_FILE,
+    engine="openpyxl"
+) as writer:
 
-az_sum  = azure_df.agg(F.sum(COL)).first()[0] or 0
-aws_sum = aws_df.agg(F.sum(COL)).first()[0] or 0
+    summary_pdf.to_excel(
+        writer,
+        sheet_name="Summary",
+        index=False
+    )
 
-diff     = az_sum - aws_sum
-diff_pct = (diff / az_sum * 100) if az_sum != 0 else 0
+    general_pdf.to_excel(
+        writer,
+        sheet_name="General_Validation",
+        index=False
+    )
 
-print(f"Azure Sum : {az_sum}")
-print(f"AWS Sum   : {aws_sum}")
-print(f"Diff      : {diff}")
-print(f"Diff %    : {diff_pct:.4f}%")
-print("Status    :", "PASS" if diff == 0 else "FAIL")
+    column_pdf.to_excel(
+        writer,
+        sheet_name="Column_Validation",
+        index=False
+    )
+
+    # --------------------------------------------------------
+    # EXCEL FORMATTING
+    # --------------------------------------------------------
+
+    workbook = writer.book
+
+    for worksheet in workbook.worksheets:
+
+        worksheet.freeze_panes = "A2"
+
+        worksheet.auto_filter.ref = (
+            worksheet.dimensions
+        )
+
+        for column_cells in worksheet.columns:
+
+            max_length = 0
+
+            column_letter = (
+                column_cells[0].column_letter
+            )
+
+            for cell in column_cells:
+
+                if cell.value is not None:
+
+                    max_length = max(
+                        max_length,
+                        len(str(cell.value))
+                    )
+
+            worksheet.column_dimensions[
+                column_letter
+            ].width = min(max_length + 3, 50)
+
+
+# ============================================================
+# 17. EXECUTION SUMMARY
+# ============================================================
+
+logger.info("=" * 60)
+
+logger.info("VALIDATION EXECUTION COMPLETED")
+
+logger.info("Total File Pairs: %s", len(FILE_PAIRS))
+
+logger.info(
+    "Successful: %s",
+    sum(
+        1 for r in all_summary_reports
+        if r["Overall Result"] in ("PASS", "FAIL")
+    )
+)
+
+logger.info(
+    "Errors: %s",
+    sum(
+        1 for r in all_summary_reports
+        if r["Overall Result"] == "ERROR"
+    )
+)
+
+logger.info("Excel Report: %s", REPORT_FILE)
+
+logger.info("=" * 60)
+
+print(f"\nFINAL REPORT GENERATED: {REPORT_FILE}")
