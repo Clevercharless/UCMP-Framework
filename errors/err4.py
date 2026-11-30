@@ -1044,3 +1044,32 @@ logger.info("Excel Report: %s", REPORT_FILE)
 logger.info("=" * 60)
 
 print(f"\nFINAL REPORT GENERATED: {REPORT_FILE}")
+
+
+
+
+# ============================================================
+# COLUMN NAME SANITIZATION
+# ============================================================
+
+def sanitize_column_name(column_name):
+
+    name = re.sub(
+        r"[^A-Za-z0-9_]",
+        "_",
+        column_name.strip()
+    )
+
+    name = re.sub(r"_+", "_", name)
+
+    return name.strip("_")
+
+
+def sanitize_dataframe_columns(df):
+
+    new_columns = [
+        sanitize_column_name(c)
+        for c in df.columns
+    ]
+
+    return df.toDF(*new_columns)
