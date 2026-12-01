@@ -55,9 +55,8 @@ CHECKS = [
 
 # Configure aggregation columns here.
 AGGREGATION_COLUMNS = [
-    "Transaction_Amount",
-    "Loan_Amount",
-    "Disbursement_Amount"
+   
+    "DISBURSAL_AMOUNT"
 ]
 
 # Relative tolerance for floating-point comparisons.
@@ -117,7 +116,7 @@ all_summary_reports = []
 
 
 # ============================================================
-# 7. COLUMN NAME SANITIZATION
+# COLUMN NAME SANITIZATION
 # ============================================================
 
 def sanitize_column_name(column_name):
@@ -130,51 +129,15 @@ def sanitize_column_name(column_name):
 
     name = re.sub(r"_+", "_", name)
 
-    name = name.strip("_")
-
-    return name or "Unnamed_Column"
+    return name.strip("_")
 
 
-def make_unique_column_names(columns):
+def sanitize_dataframe_columns(df):
 
-    """
-    Preserves original sanitized names.
-
-    Duplicate names receive suffixes:
-    Transaction_Amount
-    Transaction_Amount_1
-    Transaction_Amount_2
-
-    Matching is case-insensitive to avoid ambiguous
-    references in Spark SQL.
-    """
-
-    seen = {}
-    result = []
-
-    for column in columns:
-
-        base_name = sanitize_column_name(column)
-
-        key = base_name.lower()
-
-        occurrence = seen.get(key, 0)
-
-        if occurrence == 0:
-            new_name = base_name
-        else:
-            new_name = f"{base_name}_{occurrence}"
-
-        seen[key] = occurrence + 1
-
-        result.append(new_name)
-
-    return result
-
-
-def normalize_dataframe_columns(df):
-
-    new_columns = make_unique_column_names(df.columns)
+    new_columns = [
+        sanitize_column_name(c)
+        for c in df.columns
+    ]
 
     return df.toDF(*new_columns)
 
@@ -1045,31 +1008,4 @@ logger.info("=" * 60)
 
 print(f"\nFINAL REPORT GENERATED: {REPORT_FILE}")
 
-
-
-
-# ============================================================
-# COLUMN NAME SANITIZATION
-# ============================================================
-
-def sanitize_column_name(column_name):
-
-    name = re.sub(
-        r"[^A-Za-z0-9_]",
-        "_",
-        column_name.strip()
-    )
-
-    name = re.sub(r"_+", "_", name)
-
-    return name.strip("_")
-
-
-def sanitize_dataframe_columns(df):
-
-    new_columns = [
-        sanitize_column_name(c)
-        for c in df.columns
-    ]
-
-    return df.toDF(*new_columns)
+i want to add fill rate here
